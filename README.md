@@ -7,7 +7,7 @@ PageBot is a discord bot written in python using the discord.py library, which w
 1. Install the latest version of python3
 2. Download and Decompress PageBot
 3. Download [ffmpeg.exe](https://www.ffmpeg.org/download.html) and drop it into the PageBot directory
-4. Run the following from the PageBot directory ```pip install requirements.txt```
+4. Run the following from the PageBot directory ```pip install -r requirements.txt```
 5. Rename ```sample-secrets_file.py``` to ```secrets_file.py``` and fill in required information
 6. Run the bot with ```python pagebot.py```
 

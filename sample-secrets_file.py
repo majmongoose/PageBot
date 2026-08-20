@@ -14,3 +14,5 @@ delete_after_upload=True
 speech_to_text = True
 ## The background image for the video.
 image_path = "img/blacksmall.jpg"
+## Seconds with no new files before TTD is considered locked up (default 900 = 15 min).
+ttd_timeout = 900
