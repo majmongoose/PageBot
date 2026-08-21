@@ -140,7 +140,7 @@ def launch_and_watch(program_path):
         else:
             print("TTD has exited normally.")
             break
-        time.sleep(2)
+        time.sleep(10)
 
 if __name__ == "__main__":
     observer = Observer()
