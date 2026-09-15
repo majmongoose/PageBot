@@ -109,18 +109,22 @@ def convert_to_mp4(mp3_file):
 
 def convert_to_text(mp3_path, mp3_name):
     print(mp3_path)
+    wav_file = f"{mp3_name}.wav"
     try:
-        wav_file = f"{mp3_name}.wav"
         subprocess.run(['ffmpeg', '-y', '-i', mp3_path, wav_file])
         r = sr.Recognizer()
         with sr.AudioFile(wav_file) as source:
             data = r.record(source)
         text = r.recognize_google(data)
-        os.remove(wav_file)
         return text
     except Exception as e:
         print(f"Error during conversion: {e}")
         return ""
+    finally:
+        try:
+            os.remove(wav_file)
+        except OSError:
+            pass
 
 def parse_dispatch_filename(filename):
     name = os.path.splitext(filename)[0]
