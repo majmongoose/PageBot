@@ -307,10 +307,11 @@ async def upload_to_discord(mp4_file):
                 file=discord.File(f)
             )
 
+        print(f"[DISCORD] Uploaded: {filename}")
         if not role:
             print(f"Role '{role_name}' not found.")
         if secrets_file.delete_after_upload:
-            os.remove(mp4_file)
+            threading.Thread(target=remove_when_released, args=(mp4_file,), daemon=True).start()
     else:
         print(f"Could not find channel with ID {secrets_file.channel_id}")
 
