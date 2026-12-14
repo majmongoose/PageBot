@@ -9,6 +9,7 @@ import threading
 from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler
 import shutil
+import tempfile
 import speech_recognition as sr
 
 def wait_for_file_ready(filepath, stable_seconds=1, timeout=60):
@@ -118,7 +119,7 @@ def _process_file(filepath):
                         return
                     print(f"[MP3] File still changing after timeout, converting anyway: {filepath}")
                 if secrets_file.speech_to_text:
-                    mp3_copy = f"{filename}_stt.mp3"
+                    mp3_copy = os.path.join(tempfile.gettempdir(), os.path.basename(filename) + '_stt.mp3')
                     shutil.copy2(filepath, mp3_copy)
                 print(f"[MP3] Converting to MP4: {filepath}")
                 mp4_file = convert_to_mp4(filepath)
@@ -131,7 +132,7 @@ def _process_file(filepath):
                     print(f"[STT] Transcribing in background: {filepath}")
                     mp4_basename = os.path.basename(mp4_file)
                     def do_transcribe():
-                        text = convert_to_text(mp3_copy, filename)
+                        text = convert_to_text(mp3_copy)
                         try:
                             os.remove(mp3_copy)
                         except OSError:
@@ -221,9 +222,8 @@ def convert_to_mp4(mp3_file):
         print(f"Error during conversion: {e}")
         return None
 
-def convert_to_text(mp3_path, mp3_name):
-    print(mp3_path)
-    wav_file = f"{mp3_name}.wav"
+def convert_to_text(mp3_path):
+    wav_file = os.path.splitext(mp3_path)[0] + '.wav'
     try:
         subprocess.run(['ffmpeg', '-y', '-i', mp3_path, wav_file],
                        stdin=subprocess.DEVNULL, timeout=FFMPEG_TIMEOUT)
@@ -232,6 +232,9 @@ def convert_to_text(mp3_path, mp3_name):
             data = r.record(source)
         text = r.recognize_google(data)
         return text
+    except sr.UnknownValueError:
+        print(f"[STT] No speech recognized: {mp3_path}")
+        return ""
     except Exception as e:
         print(f"Error during conversion: {e}")
         return ""
