@@ -67,7 +67,11 @@ def _process_file(filepath):
                 _processing_files.add(filepath)
             try:
                 print(f"[MP3] Processing: {filepath}")
-                wait_for_file_ready(filepath)
+                if not wait_for_file_ready(filepath):
+                    if not os.path.exists(filepath):
+                        print(f"[MP3] File disappeared, skipping: {filepath}")
+                        return
+                    print(f"[MP3] File still changing after timeout, converting anyway: {filepath}")
                 if secrets_file.speech_to_text:
                     mp3_copy = f"{filename}_stt.mp3"
                     shutil.copy2(filepath, mp3_copy)
@@ -77,7 +81,7 @@ def _process_file(filepath):
                     print(f"[MP3] Conversion failed: {filepath}")
                     return
                 print(f"[MP3] Uploading to Discord: {mp4_file}")
-                asyncio.run_coroutine_threadsafe(upload_to_discord(mp4_file), client.loop)
+                submit_to_discord(upload_to_discord(mp4_file), f"upload {mp4_file}")
                 if secrets_file.speech_to_text:
                     print(f"[STT] Transcribing in background: {filepath}")
                     mp4_basename = os.path.basename(mp4_file)
@@ -88,9 +92,7 @@ def _process_file(filepath):
                         except OSError:
                             pass
                         if text:
-                            asyncio.run_coroutine_threadsafe(
-                                send_transcript(mp4_basename, text), client.loop
-                            )
+                            submit_to_discord(send_transcript(mp4_basename, text), f"transcript {mp4_basename}")
                     threading.Thread(target=do_transcribe, daemon=True).start()
             finally:
                 with _processing_lock:
@@ -138,19 +140,35 @@ class MyHandler(FileSystemEventHandler):
             _debounce_timers[filepath] = timer
             timer.start()
 
+FFMPEG_TIMEOUT = 120
+
+def submit_to_discord(coro, description):
+    future = asyncio.run_coroutine_threadsafe(coro, client.loop)
+    def report(f):
+        exc = f.exception()
+        if exc:
+            print(f"[ERROR] Discord {description} failed: {exc!r}")
+    future.add_done_callback(report)
+
 def convert_to_mp4(mp3_file):
     try:
         mp4_file = os.path.splitext(mp3_file)[0] + '.mp4'
-        subprocess.run([
+        result = subprocess.run([
             'ffmpeg', '-y', '-loop', '1',
             '-i', secrets_file.image_path,
             '-i', mp3_file,
             '-c:a', 'aac', '-b:a', '192k',
             '-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'stillimage', '-pix_fmt', 'yuv420p',
             '-shortest', mp4_file
-        ])
+        ], stdin=subprocess.DEVNULL, timeout=FFMPEG_TIMEOUT)
+        if result.returncode != 0:
+            print(f"[ERROR] ffmpeg exited with code {result.returncode} for {mp3_file}")
+            return None
         os.remove(mp3_file)
         return mp4_file
+    except subprocess.TimeoutExpired:
+        print(f"[ERROR] ffmpeg timed out after {FFMPEG_TIMEOUT}s for {mp3_file}")
+        return None
     except Exception as e:
         print(f"Error during conversion: {e}")
         return None
@@ -159,7 +177,8 @@ def convert_to_text(mp3_path, mp3_name):
     print(mp3_path)
     wav_file = f"{mp3_name}.wav"
     try:
-        subprocess.run(['ffmpeg', '-y', '-i', mp3_path, wav_file])
+        subprocess.run(['ffmpeg', '-y', '-i', mp3_path, wav_file],
+                       stdin=subprocess.DEVNULL, timeout=FFMPEG_TIMEOUT)
         r = sr.Recognizer()
         with sr.AudioFile(wav_file) as source:
             data = r.record(source)
@@ -252,10 +271,19 @@ def clean_ttd_temp():
         except Exception:
             pass
 
+def kill_ttd_by_name(program_path):
+    image_name = os.path.basename(program_path)
+    result = subprocess.run(['taskkill', '/F', '/T', '/IM', image_name],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if result.returncode == 0:
+        print(f"[TTD] Killed existing {image_name} instance(s)")
+        time.sleep(1)
+
 def launch_and_watch(program_path):
     global last_file_time
     program_directory = os.path.dirname(program_path)
     while True:
+        kill_ttd_by_name(program_path)
         clean_ttd_temp()
         last_file_time = time.time()
         process = subprocess.Popen(program_path, cwd=program_directory)
@@ -278,8 +306,9 @@ def launch_and_watch(program_path):
 
 if __name__ == "__main__":
     observer = None
-    observer_lock = threading.Lock()
+    observer_lock = threading.RLock()
     event_handler = MyHandler()
+    startup_done = False
 
     def start_observer():
         global observer
@@ -309,7 +338,12 @@ if __name__ == "__main__":
 
     @client.event
     async def on_ready():
+        global startup_done
         print(f'We have logged in as {client.user}')
+        if startup_done:
+            print("[DISCORD] Reconnected; watchers and TTD already running")
+            return
+        startup_done = True
 
         start_observer()
         threading.Thread(target=monitor_observer, daemon=True).start()
@@ -324,4 +358,6 @@ if __name__ == "__main__":
         if observer:
             observer.stop()
             observer.join()
+        if secrets_file.ttd_path != "":
+            kill_ttd_by_name(secrets_file.ttd_path)
 
