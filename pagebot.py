@@ -38,6 +38,64 @@ _debounce_timers = {}
 _debounce_lock = threading.Lock()
 
 DEBOUNCE_SECONDS = 0.5
+AMR_MAX_AGE_SECONDS = 600
+AMR_SWEEP_INTERVAL = 120
+STUCK_FFMPEG_SECONDS = 60
+STUCK_FFMPEG_CHECK_INTERVAL = 20
+
+def mark_file_activity():
+    global last_file_time
+    last_file_time = time.time()
+
+def delete_amr_files(max_age_seconds):
+    now = time.time()
+    for name in os.listdir(secrets_file.watch_folder):
+        if not name.lower().endswith('.amr'):
+            continue
+        path = os.path.join(secrets_file.watch_folder, name)
+        try:
+            if now - os.path.getmtime(path) >= max_age_seconds:
+                os.remove(path)
+                print(f"[AMR] Removed: {path}")
+        except OSError:
+            pass
+
+def sweep_amr_files():
+    while True:
+        time.sleep(AMR_SWEEP_INTERVAL)
+        try:
+            delete_amr_files(AMR_MAX_AGE_SECONDS)
+        except Exception as e:
+            print(f"[ERROR] AMR sweep: {e}")
+
+_FIND_FFMPEG_PS = (
+    "Get-CimInstance Win32_Process -Filter \"Name='ffmpeg.exe'\" | "
+    "ForEach-Object { '{0}|{1}|{2}|{3}' -f $_.ProcessId, $_.ParentProcessId, "
+    "[int]((Get-Date) - $_.CreationDate).TotalSeconds, $_.CommandLine }"
+)
+
+def kill_stuck_ffmpeg():
+    my_pid = os.getpid()
+    while True:
+        time.sleep(STUCK_FFMPEG_CHECK_INTERVAL)
+        try:
+            result = subprocess.run(
+                ['powershell', '-NoProfile', '-Command', _FIND_FFMPEG_PS],
+                capture_output=True, text=True, timeout=30,
+                creationflags=subprocess.CREATE_NO_WINDOW)
+            for line in result.stdout.splitlines():
+                parts = line.split('|', 3)
+                if len(parts) != 4 or not parts[0].isdigit():
+                    continue
+                pid, parent_pid, age, cmdline = int(parts[0]), int(parts[1]), int(parts[2]), parts[3]
+                if parent_pid == my_pid or '.wav' not in cmdline.lower():
+                    continue
+                if age >= STUCK_FFMPEG_SECONDS:
+                    subprocess.run(['taskkill', '/F', '/PID', str(pid)],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    print(f"[FFMPEG] Killed stuck TTD ffmpeg (pid {pid}, {age}s old): {cmdline}")
+        except Exception as e:
+            print(f"[ERROR] Stuck ffmpeg check: {e}")
 
 def _process_file(filepath):
     global last_file_time
@@ -46,19 +104,6 @@ def _process_file(filepath):
     filename, file_extension = os.path.splitext(filepath)
     last_file_time = time.time()
     try:
-        if file_extension.lower() == '.amr':
-            with _processing_lock:
-                if filepath in _processing_files:
-                    print(f"[SKIP] Already processing: {filepath}")
-                    return
-                _processing_files.add(filepath)
-            try:
-                wait_for_file_ready(filepath)
-                os.remove(filepath)
-                print(f"[AMR] Removed: {filepath}")
-            finally:
-                with _processing_lock:
-                    _processing_files.discard(filepath)
         if file_extension.lower() == '.mp3':
             with _processing_lock:
                 if filepath in _processing_files:
@@ -111,7 +156,10 @@ class MyHandler(FileSystemEventHandler):
         if filename.endswith('_stt'):
             print(f"[EVENT] Ignoring _stt file: {filepath}")
             return
-        if ext not in ('.amr', '.mp3'):
+        if ext == '.amr':
+            mark_file_activity()
+            return
+        if ext != '.mp3':
             print(f"[EVENT] Ignoring non-target file: {filepath}")
             return
         with _debounce_lock:
@@ -130,7 +178,7 @@ class MyHandler(FileSystemEventHandler):
         filename, file_extension = os.path.splitext(filepath)
         ext = file_extension.lower()
         print(f"[EVENT] on_modified: {filepath}")
-        if filename.endswith('_stt') or ext not in ('.amr', '.mp3'):
+        if filename.endswith('_stt') or ext != '.mp3':
             return
         with _debounce_lock:
             if filepath in _debounce_timers:
@@ -252,6 +300,7 @@ async def send_transcript(filename, text):
         await channel.send(embed=embed)
 
 TTD_TIMEOUT = getattr(secrets_file, 'ttd_timeout', 900)
+TTD_LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'ttd_log.txt')
 
 def kill_process_tree(pid):
     try:
@@ -285,19 +334,29 @@ def launch_and_watch(program_path):
     while True:
         kill_ttd_by_name(program_path)
         clean_ttd_temp()
+        delete_amr_files(0)
         last_file_time = time.time()
-        process = subprocess.Popen(program_path, cwd=program_directory)
+        log = open(TTD_LOG_PATH, 'a', buffering=1)
+        log.write(f"\n===== TTD launched {time.strftime('%Y-%m-%d %H:%M:%S')} =====\n")
+        process = subprocess.Popen(program_path, cwd=program_directory,
+                                   stdout=log, stderr=subprocess.STDOUT)
+        locked_up = False
         while True:
             try:
                 process.wait(timeout=30)
                 break
             except subprocess.TimeoutExpired:
                 if time.time() - last_file_time > TTD_TIMEOUT:
-                    print("TTD appears to have locked up (no new files in 15 minutes). Restarting...")
+                    locked_up = True
                     kill_process_tree(process.pid)
+                    process.wait()
                     break
-        if process.returncode is None or process.returncode != 0:
-            print("TTD has crashed. Relaunching...")
+        log.write(f"===== TTD exited {time.strftime('%Y-%m-%d %H:%M:%S')} with code {process.returncode} =====\n")
+        log.close()
+        if locked_up:
+            print("TTD appears to have locked up (no new files in 15 minutes). Restarting...")
+        elif process.returncode != 0:
+            print(f"TTD has crashed (exit code {process.returncode}, see {TTD_LOG_PATH}). Relaunching...")
             kill_process_tree(process.pid)
         else:
             print("TTD has exited normally.")
@@ -347,6 +406,8 @@ if __name__ == "__main__":
 
         start_observer()
         threading.Thread(target=monitor_observer, daemon=True).start()
+        threading.Thread(target=sweep_amr_files, daemon=True).start()
+        threading.Thread(target=kill_stuck_ffmpeg, daemon=True).start()
 
         if secrets_file.ttd_path != "":
             watchdog_thread = threading.Thread(target=launch_and_watch, args=(secrets_file.ttd_path,), daemon=True)
