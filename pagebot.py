@@ -44,6 +44,22 @@ AMR_SWEEP_INTERVAL = 120
 STUCK_FFMPEG_SECONDS = 60
 STUCK_FFMPEG_CHECK_INTERVAL = 20
 
+_completed_files = set()
+
+def remove_when_released(path, retry_seconds=2, give_up_after=300):
+    deadline = time.time() + give_up_after
+    while True:
+        try:
+            os.remove(path)
+            return
+        except FileNotFoundError:
+            return
+        except OSError:
+            if time.time() >= deadline:
+                print(f"[MP3] Gave up deleting (still in use): {path}")
+                return
+            time.sleep(retry_seconds)
+
 def mark_file_activity():
     global last_file_time
     last_file_time = time.time()
@@ -110,6 +126,9 @@ def _process_file(filepath):
                 if filepath in _processing_files:
                     print(f"[SKIP] Already processing: {filepath}")
                     return
+                if filepath in _completed_files:
+                    print(f"[SKIP] Already uploaded: {filepath}")
+                    return
                 _processing_files.add(filepath)
             try:
                 print(f"[MP3] Processing: {filepath}")
@@ -125,9 +144,14 @@ def _process_file(filepath):
                 mp4_file = convert_to_mp4(filepath)
                 if mp4_file is None:
                     print(f"[MP3] Conversion failed: {filepath}")
+                    if secrets_file.speech_to_text:
+                        remove_when_released(mp3_copy, give_up_after=0)
                     return
                 print(f"[MP3] Uploading to Discord: {mp4_file}")
                 submit_to_discord(upload_to_discord(mp4_file), f"upload {mp4_file}")
+                with _processing_lock:
+                    _completed_files.add(filepath)
+                threading.Thread(target=remove_when_released, args=(filepath,), daemon=True).start()
                 if secrets_file.speech_to_text:
                     print(f"[STT] Transcribing in background: {filepath}")
                     mp4_basename = os.path.basename(mp4_file)
@@ -213,7 +237,6 @@ def convert_to_mp4(mp3_file):
         if result.returncode != 0:
             print(f"[ERROR] ffmpeg exited with code {result.returncode} for {mp3_file}")
             return None
-        os.remove(mp3_file)
         return mp4_file
     except subprocess.TimeoutExpired:
         print(f"[ERROR] ffmpeg timed out after {FFMPEG_TIMEOUT}s for {mp3_file}")
